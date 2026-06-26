@@ -1,0 +1,7 @@
+{
+  "id": "campus-cub-thinkpad-smooth",
+  "displayName": "Campus Cub ThinkPad Smooth",
+  "description": "Campus Cub typing into a tiny ThinkPad while Codex works, with smoother eight-frame working loops.",
+  "spritesheetPath": "spritesheet.webp",
+  "kind": "animal"
+}

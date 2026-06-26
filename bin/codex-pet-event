@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+import datetime
+import json
+import os
+import sys
+from pathlib import Path
+
+
+APP_DIR = Path.home() / "Library" / "Application Support" / "CodexPet"
+EVENTS_FILE = APP_DIR / "events.ndjson"
+STATE_FILE = APP_DIR / "state.json"
+MAX_EVENTS_BYTES = 5 * 1024 * 1024
+
+SENSITIVE_KEY_PARTS = (
+    "auth",
+    "content",
+    "cookie",
+    "key",
+    "message",
+    "password",
+    "prompt",
+    "secret",
+    "text",
+    "token",
+)
+
+FAILURE_KEYS = {
+    "error",
+    "failed",
+    "failure",
+    "iserror",
+    "is_error",
+    "timedout",
+    "timed_out",
+    "timeout",
+}
+SUCCESS_KEYS = {
+    "ok",
+    "success",
+    "succeeded",
+}
+EXIT_KEYS = {
+    "exit_code",
+    "exitcode",
+    "return_code",
+    "returncode",
+    "status_code",
+    "statuscode",
+}
+STATUS_KEYS = {
+    "outcome",
+    "result",
+    "state",
+    "status",
+}
+FAILURE_VALUES = {
+    "cancelled",
+    "canceled",
+    "error",
+    "errored",
+    "fail",
+    "failed",
+    "failure",
+    "timed_out",
+    "timeout",
+}
+SUCCESS_VALUES = {
+    "complete",
+    "completed",
+    "ok",
+    "pass",
+    "passed",
+    "success",
+    "succeeded",
+}
+
+
+def now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_stdin() -> object:
+    try:
+        raw = sys.stdin.read()
+    except Exception:
+        return None
+
+    raw = raw.strip()
+    if not raw:
+        return None
+
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return {"_unparsed_stdin_bytes": len(raw.encode("utf-8", errors="replace"))}
+
+
+def shallow_keys(value: object) -> list[str]:
+    if isinstance(value, dict):
+        return sorted(str(k) for k in value.keys())
+    return []
+
+
+def key_is_sensitive(key: str) -> bool:
+    lowered = key.lower()
+    return any(part in lowered for part in SENSITIVE_KEY_PARTS)
+
+
+def normalized_key(key: str) -> str:
+    return key.replace("-", "_").lower()
+
+
+def truthy_container(value: object) -> bool:
+    if isinstance(value, (list, dict, str)):
+        return len(value) > 0
+    return bool(value)
+
+
+def outcome_from_status_string(value: str):
+    normalized = value.strip().replace("-", "_").lower()
+    if normalized in FAILURE_VALUES:
+        return "failed"
+    if normalized in SUCCESS_VALUES:
+        return "succeeded"
+    return None
+
+
+def derive_tool_outcome(value: object, depth: int = 0):
+    if depth > 6:
+        return None
+
+    if isinstance(value, dict):
+        for key, child in value.items():
+            key_string = str(key)
+            key_normalized = normalized_key(key_string)
+
+            if key_normalized in EXIT_KEYS and isinstance(child, (int, float)):
+                return "failed" if child != 0 else "succeeded"
+
+            if key_normalized in FAILURE_KEYS:
+                if isinstance(child, bool):
+                    if child:
+                        return "failed"
+                elif truthy_container(child):
+                    return "failed"
+
+            if key_normalized in SUCCESS_KEYS and isinstance(child, bool):
+                return "succeeded" if child else "failed"
+
+            if key_normalized in STATUS_KEYS and isinstance(child, str):
+                outcome = outcome_from_status_string(child)
+                if outcome is not None:
+                    return outcome
+
+        for key, child in value.items():
+            if key_is_sensitive(str(key)):
+                continue
+            outcome = derive_tool_outcome(child, depth + 1)
+            if outcome is not None:
+                return outcome
+
+    elif isinstance(value, list):
+        for child in value[:8]:
+            outcome = derive_tool_outcome(child, depth + 1)
+            if outcome is not None:
+                return outcome
+
+    return None
+
+
+def infer_failed(value: object, depth: int = 0) -> bool:
+    if depth > 6:
+        return False
+
+    if isinstance(value, dict):
+        for key, child in value.items():
+            key_normalized = normalized_key(str(key))
+
+            if key_normalized in {"exit_code", "exitcode", "returncode", "return_code"}:
+                if isinstance(child, int):
+                    return child != 0
+                if isinstance(child, str):
+                    stripped = child.strip()
+                    return bool(stripped) and stripped not in {"0", "0.0"}
+
+            if key_normalized in {"status", "result", "outcome"} and isinstance(child, str):
+                return child.strip().replace("-", "_").lower() in {
+                    "cancelled",
+                    "canceled",
+                    "error",
+                    "errored",
+                    "failed",
+                    "failure",
+                }
+
+            if key_normalized in {"error", "exception"} and truthy_container(child):
+                return True
+
+        for key, child in value.items():
+            if key_is_sensitive(str(key)):
+                continue
+            if infer_failed(child, depth + 1):
+                return True
+
+    elif isinstance(value, list):
+        return any(infer_failed(child, depth + 1) for child in value[:12])
+
+    return False
+
+
+def summarize_value(key: str, value: object, depth: int = 0) -> object:
+    if key_is_sensitive(key):
+        if isinstance(value, str):
+            return {"redacted": True, "type": "string", "length": len(value)}
+        return {"redacted": True, "type": type(value).__name__}
+
+    if isinstance(value, str):
+        if len(value) <= 80:
+            return value
+        return {"type": "string", "length": len(value)}
+
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+
+    if isinstance(value, list):
+        return {"type": "list", "count": len(value)}
+
+    if isinstance(value, dict):
+        if depth >= 1:
+            return {"type": "object", "keys": shallow_keys(value)}
+        return {
+            str(k): summarize_value(str(k), v, depth + 1)
+            for k, v in value.items()
+            if not key_is_sensitive(str(k))
+        }
+
+    return {"type": type(value).__name__}
+
+
+def find_first_key(value: object, names: set[str]) -> object:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if str(key) in names and not key_is_sensitive(str(key)):
+                return child
+        for child in value.values():
+            found = find_first_key(child, names)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for child in value[:8]:
+            found = find_first_key(child, names)
+            if found is not None:
+                return found
+    return None
+
+
+def compact_hook_input(value: object) -> dict:
+    if not isinstance(value, dict):
+        return {}
+
+    compact = {
+        "input_keys": shallow_keys(value),
+    }
+
+    outcome = derive_tool_outcome(value)
+    if outcome is not None:
+        compact["tool_outcome"] = outcome
+
+    tool = find_first_key(value, {"tool_name", "toolName", "tool", "name"})
+    if isinstance(tool, str) and len(tool) <= 120:
+        compact["tool"] = tool
+
+    source = find_first_key(value, {"source", "trigger", "reason"})
+    if isinstance(source, str) and len(source) <= 120:
+        compact["source"] = source
+
+    safe_top_level = {}
+    for key, child in value.items():
+        key_string = str(key)
+        if key_is_sensitive(key_string):
+            continue
+        if key_string in {"cwd", "tool", "tool_name", "toolName", "source", "trigger", "reason"}:
+            safe_top_level[key_string] = summarize_value(key_string, child)
+
+    if safe_top_level:
+        compact["fields"] = safe_top_level
+
+    return compact
+
+
+def rotate_if_needed() -> None:
+    try:
+        if EVENTS_FILE.exists() and EVENTS_FILE.stat().st_size > MAX_EVENTS_BYTES:
+            EVENTS_FILE.replace(EVENTS_FILE.with_suffix(".ndjson.1"))
+    except OSError:
+        pass
+
+
+def write_event(payload: dict) -> None:
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    rotate_if_needed()
+
+    line = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    with EVENTS_FILE.open("a", encoding="utf-8") as events:
+        events.write(line + "\n")
+
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(line + "\n", encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+def main() -> int:
+    event = sys.argv[1] if len(sys.argv) > 1 else "Unknown"
+    matcher = sys.argv[2] if len(sys.argv) > 2 else None
+    hook_input = parse_stdin()
+
+    payload = {
+        "version": 1,
+        "event": event,
+        "matcher": matcher,
+        "time": now_iso(),
+        "cwd": os.getcwd(),
+        "pid": os.getpid(),
+    }
+    payload.update(compact_hook_input(hook_input))
+    if event == "PostToolUse":
+        payload["failed"] = infer_failed(hook_input)
+
+    write_event(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
